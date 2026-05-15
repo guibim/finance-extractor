@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Extractor</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">Extractor</p>
+      <h1>Extrator financeiro local</h1>
+    </div>
+    <div id="ollamaStatus" class="status-pill {{ 'is-online' if ollama_ok else 'is-offline' }}">
+      <span class="status-dot"></span>
+      <span id="ollamaStatusText">{{ 'Ollama online' if ollama_ok else 'Ollama offline' }}</span>
+      <span class="model-name">{{ model }}</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="panel upload-panel" aria-labelledby="uploadTitle">
+      <div class="section-heading">
+        <div>
+          <h2 id="uploadTitle">Enviar arquivo</h2>
+          <p>PDF, imagem ou texto simples com dados financeiros.</p>
+        </div>
+      </div>
+
+      <form id="uploadForm" class="upload-form">
+        <label id="dropZone" class="drop-zone" for="fileInput" tabindex="0">
+          <input
+            id="fileInput"
+            name="arquivo"
+            type="file"
+            accept=".pdf,.jpg,.jpeg,.png,.webp,.txt,.csv,.md,.json,.xml"
+          >
+          <span class="drop-title">Solte o arquivo aqui</span>
+          <span class="drop-subtitle">ou selecione no computador</span>
+          <span id="fileName" class="file-name">Nenhum arquivo selecionado</span>
+        </label>
+
+        <div class="actions-row">
+          <button id="extractButton" class="primary-button" type="submit" disabled>
+            Extrair dados
+          </button>
+          <div id="loadingState" class="loading-state" hidden>
+            <span class="spinner"></span>
+            <span>Processando arquivo...</span>
+          </div>
+        </div>
+      </form>
+
+      <p id="messageBox" class="message" role="status" hidden></p>
+    </section>
+
+    <section id="resultsSection" class="panel results-panel" aria-labelledby="resultsTitle" hidden>
+      <div class="section-heading">
+        <div>
+          <h2 id="resultsTitle">Resultados</h2>
+          <p id="documentInfo">Documento analisado.</p>
+        </div>
+        <button id="addRowButton" class="secondary-button" type="button">Adicionar linha</button>
+      </div>
+
+      <div class="summary-grid" aria-label="Resumo financeiro">
+        <div class="summary-card">
+          <span>Entradas</span>
+          <strong id="totalEntradas">R$ 0,00</strong>
+        </div>
+        <div class="summary-card">
+          <span>Saídas</span>
+          <strong id="totalSaidas">R$ 0,00</strong>
+        </div>
+        <div class="summary-card">
+          <span>Saldo</span>
+          <strong id="saldoTotal">R$ 0,00</strong>
+        </div>
+      </div>
+
+      <div id="emptyState" class="empty-state" hidden>
+        Nenhum item financeiro foi encontrado. Adicione linhas manualmente se necessário.
+      </div>
+
+      <div class="table-shell">
+        <table>
+          <thead>
+            <tr>
+              <th>Data</th>
+              <th>Descrição</th>
+              <th>Categoria</th>
+              <th>Tipo</th>
+              <th>Valor</th>
+              <th>Confiança</th>
+              <th aria-label="Ações"></th>
+            </tr>
+          </thead>
+          <tbody id="resultsBody"></tbody>
+        </table>
+      </div>
+
+      <p id="observations" class="observations" hidden></p>
+    </section>
+
+    <section id="exportSection" class="panel export-panel" aria-labelledby="exportTitle" hidden>
+      <div class="section-heading">
+        <div>
+          <h2 id="exportTitle">Exportar</h2>
+          <p>Cole no Google Sheets com Ctrl+V.</p>
+        </div>
+        <div class="export-actions">
+          <button id="copyTsvButton" class="secondary-button" type="button">Copiar TSV</button>
+          <button id="downloadCsvButton" class="primary-button" type="button">Baixar CSV</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script>
+    const initialOllamaOk = {{ ollama_ok|tojson }};
+    const allowedExtensions = {{ allowed_extensions|tojson }};
+
+    const categories = ["Receita", "Despesa", "Fornecedor", "Serviço", "Imposto", "Salário", "Outros"];
+    const tipos = ["entrada", "saida"];
+    const state = {
+      itens: [],
+      documento: "",
+      observacoes: "",
+      selectedFile: null
+    };
+
+    const elements = {
+      uploadForm: document.querySelector("#uploadForm"),
+      dropZone: document.querySelector("#dropZone"),
+      fileInput: document.querySelector("#fileInput"),
+      fileName: document.querySelector("#fileName"),
+      extractButton: document.querySelector("#extractButton"),
+      loadingState: document.querySelector("#loadingState"),
+      messageBox: document.querySelector("#messageBox"),
+      ollamaStatus: document.querySelector("#ollamaStatus"),
+      ollamaStatusText: document.querySelector("#ollamaStatusText"),
+      resultsSection: document.querySelector("#resultsSection"),
+      exportSection: document.querySelector("#exportSection"),
+      addRowButton: document.querySelector("#addRowButton"),
+      resultsBody: document.querySelector("#resultsBody"),
+      emptyState: document.querySelector("#emptyState"),
+      documentInfo: document.querySelector("#documentInfo"),
+      observations: document.querySelector("#observations"),
+      totalEntradas: document.querySelector("#totalEntradas"),
+      totalSaidas: document.querySelector("#totalSaidas"),
+      saldoTotal: document.querySelector("#saldoTotal"),
+      copyTsvButton: document.querySelector("#copyTsvButton"),
+      downloadCsvButton: document.querySelector("#downloadCsvButton"),
+      toast: document.querySelector("#toast")
+    };
+
+    setOllamaStatus(initialOllamaOk);
+    window.setInterval(refreshStatus, 30000);
+
+    elements.dropZone.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      elements.dropZone.classList.add("is-dragging");
+    });
+
+    elements.dropZone.addEventListener("dragleave", () => {
+      elements.dropZone.classList.remove("is-dragging");
+    });
+
+    elements.dropZone.addEventListener("drop", (event) => {
+      event.preventDefault();
+      elements.dropZone.classList.remove("is-dragging");
+      const [file] = event.dataTransfer.files;
+      if (file) {
+        elements.fileInput.files = event.dataTransfer.files;
+        selectFile(file);
+      }
+    });
+
+    elements.fileInput.addEventListener("change", () => {
+      const [file] = elements.fileInput.files;
+      selectFile(file || null);
+    });
+
+    elements.uploadForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!state.selectedFile) {
+        showMessage("Selecione um arquivo antes de extrair.", "error");
+        return;
+      }
+
+      setLoading(true);
+      showMessage("", "info", true);
+
+      const formData = new FormData();
+      formData.append("arquivo", state.selectedFile);
+
+      try {
+        const response = await fetch("/extrair", {
+          method: "POST",
+          body: formData
+        });
+        const payload = await response.json();
+        if (!response.ok) {
+          throw new Error(payload.erro || "Nao foi possivel processar o arquivo.");
+        }
+
+        state.itens = Array.isArray(payload.itens) ? payload.itens.map(normalizeItem) : [];
+        state.documento = payload.documento || "Documento financeiro";
+        state.observacoes = payload.observacoes || "";
+        renderResults();
+        showToast("Extração concluída.");
+      } catch (error) {
+        showMessage(error.message, "error");
+      } finally {
+        setLoading(false);
+        refreshStatus();
+      }
+    });
+
+    elements.addRowButton.addEventListener("click", () => {
+      state.itens.push(normalizeItem());
+      renderResults();
+    });
+
+    elements.copyTsvButton.addEventListener("click", async () => {
+      try {
+        const response = await fetch("/exportar/tsv", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({itens: state.itens})
+        });
+        const payload = await response.json();
+        if (!response.ok) {
+          throw new Error(payload.erro || "Nao foi possivel gerar TSV.");
+        }
+        await copyToClipboard(payload.tsv);
+        showToast("TSV copiado.");
+      } catch (error) {
+        showMessage(error.message, "error");
+      }
+    });
+
+    elements.downloadCsvButton.addEventListener("click", async () => {
+      try {
+        const response = await fetch("/exportar/csv", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({itens: state.itens})
+        });
+        if (!response.ok) {
+          const payload = await response.json();
+          throw new Error(payload.erro || "Nao foi possivel gerar CSV.");
+        }
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "extrato_financeiro.csv";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        showToast("CSV gerado.");
+      } catch (error) {
+        showMessage(error.message, "error");
+      }
+    });
+
+    function selectFile(file) {
+      state.selectedFile = file;
+      elements.extractButton.disabled = !file;
+
+      if (!file) {
+        elements.fileName.textContent = "Nenhum arquivo selecionado";
+        return;
+      }
+
+      const extension = file.name.split(".").pop().toLowerCase();
+      if (!allowedExtensions.includes(extension)) {
+        showMessage("Tipo de arquivo nao suportado.", "error");
+        elements.extractButton.disabled = true;
+      } else {
+        showMessage("", "info", true);
+      }
+
+      elements.fileName.textContent = `${file.name} · ${formatBytes(file.size)}`;
+    }
+
+    async function refreshStatus() {
+      try {
+        const response = await fetch("/status");
+        const payload = await response.json();
+        setOllamaStatus(Boolean(payload.ollama_ok));
+      } catch {
+        setOllamaStatus(false);
+      }
+    }
+
+    function setOllamaStatus(isOnline) {
+      elements.ollamaStatus.classList.toggle("is-online", isOnline);
+      elements.ollamaStatus.classList.toggle("is-offline", !isOnline);
+      elements.ollamaStatusText.textContent = isOnline ? "Ollama online" : "Ollama offline";
+    }
+
+    function renderResults() {
+      elements.resultsSection.hidden = false;
+      elements.exportSection.hidden = false;
+      elements.documentInfo.textContent = state.documento || "Documento analisado.";
+      elements.observations.hidden = !state.observacoes;
+      elements.observations.textContent = state.observacoes;
+      elements.emptyState.hidden = state.itens.length > 0;
+
+      elements.resultsBody.textContent = "";
+      state.itens.forEach((item, index) => {
+        elements.resultsBody.appendChild(createRow(item, index));
+      });
+
+      renderSummary();
+    }
+
+    function createRow(item, index) {
+      const row = document.createElement("tr");
+      row.classList.toggle("requires-review", parseNumber(item.confianca) < 0.75);
+
+      row.appendChild(createCell(createTextInput(item.data, "data", index, "Data")));
+      row.appendChild(createCell(createTextInput(item.descricao, "descricao", index, "Descrição")));
+      row.appendChild(createCell(createSelect(item.categoria, "categoria", categories, index)));
+      row.appendChild(createCell(createSelect(item.tipo, "tipo", tipos, index)));
+      row.appendChild(createCell(createNumberInput(item.valor, "valor", index, "Valor")));
+      row.appendChild(createCell(createConfidenceInput(item.confianca, index)));
+      row.appendChild(createCell(createDeleteButton(index), "action-cell"));
+      return row;
+    }
+
+    function createCell(child, className = "") {
+      const cell = document.createElement("td");
+      if (className) {
+        cell.className = className;
+      }
+      cell.appendChild(child);
+      return cell;
+    }
+
+    function createTextInput(value, key, index, label) {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.value = value || "";
+      input.setAttribute("aria-label", label);
+      input.addEventListener("input", () => {
+        state.itens[index][key] = input.value;
+      });
+      return input;
+    }
+
+    function createNumberInput(value, key, index, label) {
+      const input = document.createElement("input");
+      input.type = "number";
+      input.step = "0.01";
+      input.value = value || 0;
+      input.setAttribute("aria-label", label);
+      input.addEventListener("input", () => {
+        state.itens[index][key] = parseNumber(input.value);
+        renderSummary();
+      });
+      return input;
+    }
+
+    function createConfidenceInput(value, index) {
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "0";
+      input.max = "1";
+      input.step = "0.01";
+      input.value = clamp(parseNumber(value), 0, 1);
+      input.setAttribute("aria-label", "Confiança");
+      input.addEventListener("input", () => {
+        state.itens[index].confianca = clamp(parseNumber(input.value), 0, 1);
+        const row = input.closest("tr");
+        if (row) {
+          row.classList.toggle("requires-review", state.itens[index].confianca < 0.75);
+        }
+      });
+      return input;
+    }
+
+    function createSelect(value, key, options, index) {
+      const select = document.createElement("select");
+      options.forEach((optionValue) => {
+        const option = document.createElement("option");
+        option.value = optionValue;
+        option.textContent = optionValue;
+        select.appendChild(option);
+      });
+      select.value = options.includes(value) ? value : options[options.length - 1];
+      state.itens[index][key] = select.value;
+      select.addEventListener("change", () => {
+        state.itens[index][key] = select.value;
+        renderSummary();
+      });
+      return select;
+    }
+
+    function createDeleteButton(index) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "delete-button";
+      button.textContent = "Remover";
+      button.addEventListener("click", () => {
+        state.itens.splice(index, 1);
+        renderResults();
+      });
+      return button;
+    }
+
+    function renderSummary() {
+      const totals = state.itens.reduce((acc, item) => {
+        const value = parseNumber(item.valor);
+        if (item.tipo === "entrada") {
+          acc.entradas += value;
+        } else {
+          acc.saidas += value;
+        }
+        return acc;
+      }, {entradas: 0, saidas: 0});
+
+      elements.totalEntradas.textContent = formatCurrency(totals.entradas);
+      elements.totalSaidas.textContent = formatCurrency(totals.saidas);
+      elements.saldoTotal.textContent = formatCurrency(totals.entradas - totals.saidas);
+    }
+
+    function normalizeItem(item = {}) {
+      return {
+        data: String(item.data || ""),
+        descricao: String(item.descricao || ""),
+        categoria: categories.includes(item.categoria) ? item.categoria : "Outros",
+        tipo: tipos.includes(item.tipo) ? item.tipo : "saida",
+        valor: parseNumber(item.valor),
+        confianca: clamp(parseNumber(item.confianca), 0, 1)
+      };
+    }
+
+    function parseNumber(value) {
+      if (typeof value === "number") {
+        return Number.isFinite(value) ? value : 0;
+      }
+      let normalized = String(value || "0").replace("R$", "").trim().replace(/\s/g, "");
+      if (normalized.includes(",") && normalized.includes(".")) {
+        normalized = normalized.replace(/\./g, "").replace(",", ".");
+      } else {
+        normalized = normalized.replace(",", ".");
+      }
+      const parsed = Number.parseFloat(normalized);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+
+    function clamp(value, min, max) {
+      return Math.min(Math.max(value, min), max);
+    }
+
+    function setLoading(isLoading) {
+      elements.extractButton.disabled = isLoading || !state.selectedFile;
+      elements.loadingState.hidden = !isLoading;
+    }
+
+    function showMessage(text, type = "info", hide = false) {
+      elements.messageBox.hidden = hide || !text;
+      elements.messageBox.textContent = text;
+      elements.messageBox.className = `message is-${type}`;
+    }
+
+    function showToast(text) {
+      elements.toast.textContent = text;
+      elements.toast.hidden = false;
+      window.clearTimeout(showToast.timeout);
+      showToast.timeout = window.setTimeout(() => {
+        elements.toast.hidden = true;
+      }, 2600);
+    }
+
+    async function copyToClipboard(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.left = "-999px";
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      textarea.remove();
+    }
+
+    function formatCurrency(value) {
+      return new Intl.NumberFormat("pt-BR", {
+        style: "currency",
+        currency: "BRL"
+      }).format(value);
+    }
+
+    function formatBytes(bytes) {
+      if (!bytes) {
+        return "0 KB";
+      }
+      const units = ["B", "KB", "MB", "GB"];
+      const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+      const size = bytes / Math.pow(1024, exponent);
+      return `${size.toFixed(size >= 10 ? 0 : 1)} ${units[exponent]}`;
+    }
+  </script>
+</body>
+</html>

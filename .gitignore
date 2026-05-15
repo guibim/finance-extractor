@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+uploads/*
+!uploads/.gitkeep
+exports/*
+!exports/.gitkeep
+
+build/
+dist/
+*.spec
+server.*.log
